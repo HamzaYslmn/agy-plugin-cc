@@ -22,6 +22,7 @@ Gemini only reads your files unless you ask it to change something. It can also 
 ```
 
 `/agy:setup` tells you whether everything is ready and which models will be used.
+`/agy:usage` shows how much of your weekly and 5-hour Gemini quota is left.
 
 ## Examples
 

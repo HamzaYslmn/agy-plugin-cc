@@ -194,6 +194,19 @@ def cmd_setup(a) -> int:
     return 0
 
 
+def cmd_usage(a) -> int:
+    """agy answers /usage and /credits itself: no model turn, no quota spent. agy exposes no
+    image-generation limit at all. Always exits 0 (runs under `!` preprocessing)."""
+    for c in ("/usage", "/credits"):
+        try:
+            out = subprocess.run([AGY, "--print", c, "--output-format", "json"], timeout=60,
+                                 **HIDDEN).stdout
+            print(json.loads(out)["response"].strip())
+        except Exception as e:
+            print(f"{c}: FAILED ({str(e)[:200]}). Run /agy:setup.")
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
     i = argv.index("--") if "--" in argv else len(argv)
@@ -221,13 +234,15 @@ def main() -> int:
 
     sub.add_parser("setup", parents=[c], help="check agy is installed and signed in"
                    ).set_defaults(fn=cmd_setup)
+    sub.add_parser("usage", parents=[c], help="remaining quota and credits"
+                   ).set_defaults(fn=cmd_usage)
 
     a = ap.parse_args(argv[:i])
     a.extra = argv[i + 1:]
     if a.cmd == "ask" and not a.prompt:
         a.prompt = [sys.stdin.read()]
-    if a.cmd == "setup":
-        return cmd_setup(a)
+    if a.cmd in ("setup", "usage"):
+        return a.fn(a)
     keep_updated()
     a.model = a.model or pick_model(a.cmd != "image")   # image: untested on the Orchestrator
     try:
