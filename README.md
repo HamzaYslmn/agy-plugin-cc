@@ -1,0 +1,34 @@
+# agy-plugin-cc
+
+Let Claude Code hand work to Google Gemini.
+
+Type `/agy:agy` and a task. A small Sonnet helper passes it unchanged to Gemini's newest Orchestrator,
+which plans the job, runs its own agents and sends the answer back. Your main Claude session stays
+free and doesn't spend effort on it.
+
+Gemini only reads your files unless you ask it to change something. It can also make images.
+
+## What you need
+
+- The agy (Antigravity) CLI, signed in. Run `agy` once to log in.
+- [uv](https://docs.astral.sh/uv/)
+
+## Install
+
+```
+/plugin marketplace add HamzaYslmn/agy-plugin-cc
+/plugin install agy@agy-plugin-cc
+/agy:setup
+```
+
+`/agy:setup` tells you whether everything is ready and which models will be used.
+
+## Examples
+
+```
+/agy:agy review src/worker.py for race conditions
+/agy:agy fix the failing test in tests/test_api.py
+/agy:agy draw a forest road at dusk, 16:9
+```
+
+To update: `/plugin marketplace update agy-plugin-cc`

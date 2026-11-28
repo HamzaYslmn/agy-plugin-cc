@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Drive the agy (Antigravity / Gemini) CLI from Claude Code. Stdlib only: `uv run agy.py ...`.
+
+One hidden `agy --print` per task, prompt over stdin as stream-json (no argv limit, no codepage
+mangling). Model: agy's flagship family at its highest tier. Args after `--` go to agy verbatim.
+"""
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+AGY = shutil.which("agy") or "agy"
+HOME = Path.home() / ".gemini" / "antigravity-cli"
+SESSIONS = HOME / "claude-sessions"
+MODEL_CACHE = HOME / "claude-models.txt"     # 1 h: `agy models` is a ~3 s fetch
+UPDATE_STAMP = HOME / "claude-last-update.txt"
+TIERS = ["low", "medium", "high", "xhigh", "max"]
+TIER_RE = re.compile(r"-(%s)$" % "|".join(TIERS))
+AUTH_RE = re.compile(r"not logged in|sign in to|log in to|authenticat\w* fail|no token", re.I)
+# Trusted workspaces let default mode edit, and user-level command allows can write too.
+READONLY = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"]}})
+# The window flash: agy's background updater runs detached (no console) and its `agy --version`
+# child gets a fresh visible one. Only this switch reaches it ("true" exactly); keep_updated()
+# takes over the updating, in our hidden console.
+os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+HIDDEN = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
+if os.name == "nt":
+    HIDDEN["creationflags"] = 0x08000000      # CREATE_NO_WINDOW
+PREAMBLE = ("Workspace: {root}\nRead files with view_file using absolute paths. "
+            "Do not use run_command to read, list or move files.\n\n")
+
+
+def fresh(path: Path, secs: int) -> bool:
+    return path.exists() and time.time() - path.stat().st_mtime < secs
+
+
+def keep_updated() -> None:
+    """Daily `agy update`, stamped first so a hang isn't retried. Never blocks the task."""
+    if not fresh(UPDATE_STAMP, 86400):
+        with contextlib.suppress(Exception):
+            UPDATE_STAMP.touch()
+            subprocess.run([AGY, "update"], timeout=180, **HIDDEN)
+
+
+def pick_model(orchestrator: bool = True) -> str | None:
+    """agy's newest Orchestrator (plans, then runs its own subagents; Google fixes its effort),
+    else the flagship (listed first) at its highest tier. None = agy's own default.
+    ponytail: "listed first = newest" is agy's ordering, not a contract; pass -m if it breaks."""
+    if not fresh(MODEL_CACHE, 3600):
+        out = subprocess.run([AGY, "models"], timeout=60, **HIDDEN).stdout
+        rows = [l.split("\t")[0] for l in out.splitlines() if "\t" in l]
+        if not rows:
+            return None
+        MODEL_CACHE.write_text("\n".join(rows), encoding="utf-8")
+    rows = MODEL_CACHE.read_text(encoding="utf-8").split()
+    orch = next((r for r in rows if "orchestrator" in r), None)
+    if orchestrator and orch:
+        return orch
+    first = next((r for r in rows if r.startswith("gemini-") and TIER_RE.search(r)), None)
+    if not first:
+        return None
+    fam = TIER_RE.sub("", first)
+    return max((r for r in rows if TIER_RE.sub("", r) == fam and TIER_RE.search(r)),
+               key=lambda r: TIERS.index(TIER_RE.search(r)[1]))
+
+
+def run(prompt: str, a, conv: str | None = None) -> dict:
+    """One agy turn -> result record, plus the model agy reports it ran."""
+    cmd = [AGY, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
+           "--print-timeout", f"{a.timeout}s", "--add-dir", os.getcwd()]
+    cmd += ["--model", a.model] if a.model else []
+    if a.write:
+        cmd += ["--mode", "accept-edits"]     # inside --add-dir dirs only
+    elif a.cmd != "image":                    # image tool writes into agy's own folder
+        cmd += ["--settings", READONLY]
+    for d in a.dir:
+        cmd += ["--add-dir", d]
+    cmd += ["--conversation", conv] if conv else []
+    cmd += a.extra
+    msg = json.dumps({"event": "user", "message": {"role": "user", "content":
+                      PREAMBLE.format(root=os.getcwd()) + prompt}}) + "\n"
+
+    for attempt in (1, 2, 3):   # a cold start can answer with a sign-in message: retry that only
+        try:
+            p = subprocess.run(cmd, input=msg, timeout=a.timeout + 30, **HIDDEN)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"no answer within {a.timeout + 30}s")
+        evs = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+        rec = next((e["result"] for e in evs if e.get("event") == "result"), None)
+        if rec:
+            if rec.get("status") != "SUCCESS":
+                raise RuntimeError(rec.get("error") or rec.get("response") or "agy failed")
+            # A denied tool is SUCCESS + empty reply, reason on stderr only.
+            if not rec.get("response", "").strip() and p.stderr.strip():
+                raise RuntimeError(p.stderr.strip())
+            rec["model"] = next((e["init"].get("model") for e in evs if e.get("event") == "init"),
+                                None)
+            return rec
+        out = (p.stdout + p.stderr).strip()
+        if not AUTH_RE.search(out):
+            raise RuntimeError(out or f"agy exited {p.returncode} with no output")
+        time.sleep(3 * attempt)
+    raise RuntimeError(out)
+
+
+def turn(prompt: str, a) -> dict:
+    """One prompt, resuming and saving named session `a.session` if set."""
+    f = a.session and SESSIONS / (re.sub(r"[^\w.-]", "_", a.session) + ".id")
+    rec = run(prompt, a, f.read_text().strip() if f and f.exists() else None)
+    if f:
+        SESSIONS.mkdir(parents=True, exist_ok=True)
+        f.write_text(rec["conversation_id"])
+    return rec
+
+
+def pmap(fn, items, jobs) -> list:
+    """Parallel map; exceptions come back as values so one failure can't kill the batch."""
+    def safe(x):
+        try:
+            return fn(x)
+        except Exception as e:
+            return e
+    with ThreadPoolExecutor(max(1, jobs)) as ex:
+        return list(ex.map(safe, items))
+
+
+def report(labels, results) -> int:
+    for label, r in zip(labels, results):
+        if isinstance(r, Exception):
+            print(f"FAILED {label}: {r}", file=sys.stderr)
+        else:
+            print(f"===== {label} =====\n{r}" if len(results) > 1 else r)
+    return int(any(isinstance(r, Exception) for r in results))
+
+
+def cmd_ask(a) -> int:
+    recs = pmap(lambda p: turn(p, a), a.prompt, 1 if a.session else a.jobs)  # a session is serial
+    print(f"[agy model: {a.model}]", file=sys.stderr)
+    return report([f"[{i}]" for i in range(1, len(recs) + 1)],
+                  [r if isinstance(r, Exception) else r["response"].rstrip() for r in recs])
+
+
+def gen_image(prompt: str, out: str, a) -> Path:
+    """The tool ignores the requested path and writes into agy's brain/ folder, so each request
+    carries a unique image_name and is matched on it (also what makes parallel safe)."""
+    token = "gi" + uuid.uuid4().hex[:10]
+    aspect = f"Pass aspect_ratio exactly: {a.aspect}\n" if a.aspect else ""
+    since, said = time.time() - 60, ""
+    try:   # a refused generation (quota) is a SUCCESS whose reply says why
+        said = run("Use ONLY the generate_image tool, exactly once, then stop. No shell, do not "
+                   f"move the file.\nPass image_name exactly: {token}\n{aspect}\n"
+                   f"Generate this image: {prompt}", a)["response"].strip()
+    except RuntimeError as e:
+        said = str(e)          # the image can exist even when the turn ended badly
+    hits = [p for p in (HOME / "brain").rglob(token + "*") if p.stat().st_mtime > since]
+    if not hits:
+        raise RuntimeError(f"no image produced. agy said: {said or '(nothing)'}")
+    src = max(hits, key=lambda p: p.stat().st_mtime)
+    dst = Path(out).with_suffix(src.suffix.lower())   # real format wins (usually .jpg)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    return dst.resolve()
+
+
+def cmd_image(a) -> int:
+    if len(a.prompt) != len(a.out):
+        sys.exit(f"{len(a.prompt)} prompts but {len(a.out)} outputs")
+    return report(a.out, pmap(lambda io: gen_image(*io, a), list(zip(a.prompt, a.out)), a.jobs))
+
+
+def cmd_setup(a) -> int:
+    """Readiness check. Always exits 0: it runs under a skill's `!` preprocessing, where a
+    non-zero exit aborts the whole invocation."""
+    if not shutil.which("agy"):
+        print("agy: NOT FOUND on PATH. Install Google's Antigravity CLI (agy), then run `agy` "
+              "once to sign in.")
+        return 0
+    try:
+        print("agy:", subprocess.run([AGY, "--version"], timeout=30, **HIDDEN).stdout.strip())
+        a.model, a.timeout = None, 60                     # agy's default: quick and cheap
+        run("Reply with exactly: OK", a)
+        print("sign-in: OK")
+        print(f"/agy model: {pick_model()}   image model: {pick_model(False)}")
+    except Exception as e:
+        print(f"FAILED: {str(e)[:300]}. Run `agy` once interactively to sign in.")
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    i = argv.index("--") if "--" in argv else len(argv)
+    c = argparse.ArgumentParser(add_help=False)
+    c.add_argument("-m", "--model", help="exact id from `agy models` (default: strongest)")
+    c.add_argument("-j", "--jobs", type=int, default=4, help="parallel agy processes")
+    # 480 + 30 s grace stays under the Bash tool's 600 s cap, so our error fires, not its kill.
+    c.add_argument("-t", "--timeout", type=int, default=480, help="seconds per turn")
+    c.add_argument("-d", "--dir", action="append", default=[], help="extra workspace dir")
+    c.set_defaults(session=None, write=False, aspect=None)
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    k = sub.add_parser("ask", parents=[c], help="run prompts in parallel; none = stdin")
+    k.add_argument("prompt", nargs="*")
+    k.add_argument("-s", "--session", help="named session; resumes the same conversation")
+    k.add_argument("-w", "--write", action="store_true", help="agent may edit workspace files")
+    k.set_defaults(fn=cmd_ask)
+
+    g = sub.add_parser("image", parents=[c], help="generate images, one -o per prompt")
+    g.add_argument("prompt", nargs="+")
+    g.add_argument("-o", "--out", nargs="+", required=True)
+    g.add_argument("--aspect", help="e.g. 16:9")
+    g.set_defaults(fn=cmd_image)
+
+    sub.add_parser("setup", parents=[c], help="check agy is installed and signed in"
+                   ).set_defaults(fn=cmd_setup)
+
+    a = ap.parse_args(argv[:i])
+    a.extra = argv[i + 1:]
+    if a.cmd == "ask" and not a.prompt:
+        a.prompt = [sys.stdin.read()]
+    if a.cmd == "setup":
+        return cmd_setup(a)
+    keep_updated()
+    a.model = a.model or pick_model(a.cmd != "image")   # image: untested on the Orchestrator
+    try:
+        return a.fn(a)
+    except (RuntimeError, OSError) as e:
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    for s in (sys.stdin, sys.stdout, sys.stderr):   # Windows pipes default to cp1252
+        s.reconfigure(encoding="utf-8")
+    sys.exit(main())

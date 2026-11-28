@@ -1,0 +1,7 @@
+{
+  "name": "agy",
+  "description": "Hand tasks to Google Gemini via the agy CLI: agy's Orchestrator plans and runs its own subagents, forwarded by a cheap Sonnet subagent. Includes setup check and images.",
+  "author": {
+    "name": "HamzaYslmn"
+  }
+}
