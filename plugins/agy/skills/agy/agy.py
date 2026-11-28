@@ -22,6 +22,7 @@ HOME = Path.home() / ".gemini" / "antigravity-cli"
 SESSIONS = HOME / "claude-sessions"
 MODEL_CACHE = HOME / "claude-models.txt"     # 1 h: `agy models` is a ~3 s fetch
 UPDATE_STAMP = HOME / "claude-last-update.txt"
+JOBS = HOME / "claude-jobs.jsonl"
 TIERS = ["low", "medium", "high", "xhigh", "max"]
 TIER_RE = re.compile(r"-(%s)$" % "|".join(TIERS))
 AUTH_RE = re.compile(r"not logged in|sign in to|log in to|authenticat\w* fail|no token", re.I)
@@ -72,7 +73,27 @@ def pick_model(orchestrator: bool = True) -> str | None:
                key=lambda r: TIERS.index(TIER_RE.search(r)[1]))
 
 
-def run(prompt: str, a, conv: str | None = None) -> dict:
+def log_job(**rec) -> None:
+    """Append-only job log for `status`. ponytail: never trimmed; lines are tiny."""
+    with contextlib.suppress(OSError), JOBS.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def run(prompt: str, a, conv: str | None = None, label: str | None = None) -> dict:
+    """agy_turn() plus a start and an end line in the job log."""
+    job, t0 = uuid.uuid4().hex[:8], time.time()
+    log_job(id=job, kind=a.cmd, start=t0, cwd=os.getcwd(), model=a.model,
+            task=" ".join((label or prompt).split())[:90], timeout=a.timeout + 30)
+    try:
+        rec = agy_turn(prompt, a, conv)
+        log_job(id=job, end=time.time(), status="done", conversation=rec["conversation_id"])
+        return rec
+    except Exception as e:
+        log_job(id=job, end=time.time(), status="failed", error=str(e)[:120])
+        raise
+
+
+def agy_turn(prompt: str, a, conv: str | None = None) -> dict:
     """One agy turn -> result record, plus the model agy reports it ran."""
     cmd = [AGY, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
            "--print-timeout", f"{a.timeout}s", "--add-dir", os.getcwd()]
@@ -157,7 +178,7 @@ def gen_image(prompt: str, out: str, a) -> Path:
     try:   # a refused generation (quota) is a SUCCESS whose reply says why
         said = run("Use ONLY the generate_image tool, exactly once, then stop. No shell, do not "
                    f"move the file.\nPass image_name exactly: {token}\n{aspect}\n"
-                   f"Generate this image: {prompt}", a)["response"].strip()
+                   f"Generate this image: {prompt}", a, label=prompt)["response"].strip()
     except RuntimeError as e:
         said = str(e)          # the image can exist even when the turn ended badly
     hits = [p for p in (HOME / "brain").rglob(token + "*") if p.stat().st_mtime > since]
@@ -186,11 +207,35 @@ def cmd_setup(a) -> int:
     try:
         print("agy:", subprocess.run([AGY, "--version"], timeout=30, **HIDDEN).stdout.strip())
         a.model, a.timeout = None, 60                     # agy's default: quick and cheap
-        run("Reply with exactly: OK", a)
+        agy_turn("Reply with exactly: OK", a)                # not a job: kept out of status
         print("sign-in: OK")
         print(f"/agy model: {pick_model()}   image model: {pick_model(False)}")
     except Exception as e:
         print(f"FAILED: {str(e)[:300]}. Run `agy` once interactively to sign in.")
+    return 0
+
+
+def cmd_status(a) -> int:
+    """Last 10 jobs as a table, newest first. A job with no end line is `running` until its
+    timeout has passed, then `lost` (killed process, closed session). Always exits 0."""
+    jobs: dict[str, dict] = {}
+    with contextlib.suppress(OSError):
+        for line in JOBS.read_text(encoding="utf-8").splitlines():
+            with contextlib.suppress(ValueError):
+                r = json.loads(line)
+                jobs.setdefault(r["id"], {}).update(r)
+    rows = sorted((j for j in jobs.values() if "start" in j), key=lambda j: -j["start"])[:10]
+    if not rows:
+        print("No agy jobs yet.")
+        return 0
+    now = time.time()
+    print("id | kind | status | started | duration | model | task | detail")
+    for j in rows:
+        status = j.get("status") or ("running" if now - j["start"] < j["timeout"] else "lost")
+        secs = int(j.get("end", now) - j["start"])
+        print(" | ".join([j["id"], j["kind"], status, time.strftime("%m-%d %H:%M",
+              time.localtime(j["start"])), f"{secs // 60}m {secs % 60:02d}s",
+              j.get("model") or "-", j["task"], j.get("error") or j.get("conversation", "")]))
     return 0
 
 
@@ -236,12 +281,14 @@ def main() -> int:
                    ).set_defaults(fn=cmd_setup)
     sub.add_parser("usage", parents=[c], help="remaining quota and credits"
                    ).set_defaults(fn=cmd_usage)
+    sub.add_parser("status", parents=[c], help="recent and running agy jobs"
+                   ).set_defaults(fn=cmd_status)
 
     a = ap.parse_args(argv[:i])
     a.extra = argv[i + 1:]
     if a.cmd == "ask" and not a.prompt:
         a.prompt = [sys.stdin.read()]
-    if a.cmd in ("setup", "usage"):
+    if a.cmd in ("setup", "usage", "status"):
         return a.fn(a)
     keep_updated()
     a.model = a.model or pick_model(a.cmd != "image")   # image: untested on the Orchestrator

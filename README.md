@@ -1,5 +1,7 @@
 # agy-plugin-cc
 
+![Claude Code and Gemini working together](docs/banner.webp)
+
 Let Claude Code hand work to Google Gemini.
 
 Type `/agy:agy` and a task. A small Sonnet helper passes it unchanged to Gemini's newest Orchestrator,
@@ -21,8 +23,9 @@ Gemini only reads your files unless you ask it to change something. It can also 
 /agy:setup
 ```
 
-`/agy:setup` tells you whether everything is ready and which models will be used.
-`/agy:usage` shows how much of your weekly and 5-hour Gemini quota is left.
+- `/agy:setup` tells you whether everything is ready and which models will be used.
+- `/agy:usage` shows how much of your weekly and 5-hour Gemini quota is left.
+- `/agy:status` lists running and recent Gemini jobs.
 
 ## Examples
 
