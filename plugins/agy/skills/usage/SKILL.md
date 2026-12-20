@@ -7,4 +7,4 @@ disable-model-invocation: true
 !`uv run "${CLAUDE_PLUGIN_ROOT}/skills/agy/agy.py" usage`
 
 Show the output above as a short table: group, limit, remaining %, and when it resets in local time.
-Gemini 3.8 Flash and the Orchestrators share the Gemini group. agy does not report image-generation limits.
+agy does not report image-generation limits.

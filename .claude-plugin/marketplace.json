@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "agy",
-      "description": "Hand tasks to Google Gemini via the agy CLI: agy's Orchestrator plans and runs its own subagents, forwarded by a cheap Sonnet subagent. Includes setup check and images.",
+      "description": "Hand tasks to Google Gemini via the agy CLI: the newest Gemini at high effort by default, forwarded by a cheap Sonnet subagent. Includes setup check and images.",
       "source": "./plugins/agy"
     }
   ]

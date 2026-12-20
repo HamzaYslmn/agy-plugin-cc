@@ -4,9 +4,12 @@
 
 Let Claude Code hand work to Google Gemini.
 
-Type `/agy:agy` and a task. A small Sonnet helper passes it unchanged to Gemini's newest Orchestrator,
-which plans the job, runs its own agents and sends the answer back. Your main Claude session stays
-free and doesn't spend effort on it.
+Type `/agy:agy` and a task. A small Sonnet helper passes it unchanged to Gemini and sends the answer
+back. Your main Claude session stays free and doesn't spend effort on it.
+
+By default it uses the newest Gemini in `agy models` (highest version: 4, 5, 6...) at high effort,
+looked up each hour, so no model name goes stale. Higher tiers (xhigh, max) empty the 5-hour quota fast; pick one, or any other
+model, by name: `/agy:agy use gemini-...-xhigh to ...`.
 
 Gemini only reads your files unless you ask it to change something. It can also make images.
 

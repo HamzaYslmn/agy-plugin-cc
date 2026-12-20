@@ -1,6 +1,6 @@
 ---
 name: agy
-description: Hand a task to Google Gemini through the agy CLI. agy's newest Orchestrator plans the work and runs its own subagents. Runs in a cheap forked subagent that only forwards, so the main session does no work. Also for Turkish requests - gemini'ye sor, agy ile yap, gemini'ye yaptır, görsel üret. Use when the user wants Gemini to do something, or a second opinion from another model.
+description: Hand a task to Google Gemini through the agy CLI, always the newest Gemini at high effort by default (pass -m to pick another). Runs in a cheap forked subagent that only forwards, so the main session does no work. Also for Turkish requests - gemini'ye sor, agy ile yap, gemini'ye yaptır, görsel üret. Use when the user wants Gemini to do something, or a second opinion from another model.
 argument-hint: "[task for Gemini]"
 context: fork
 agent: general-purpose
@@ -27,6 +27,8 @@ How to forward it:
   AGY_EOF
   ```
 
+- Add `-m <model>` after `ask` only if the user names a model; take the exact id from `agy models`.
+  Never write a model name into this skill.
 - Add `-w` after `ask` only if the user's own words ask to change, fix, write, create or delete files.
   Without `-w`, Gemini is read-only.
 - If the request is to generate an image, run this instead and add `--aspect 16:9` if a ratio is named:
