@@ -2,8 +2,8 @@
 """Drive the agy (Antigravity / Gemini) CLI from Claude Code. Stdlib only: `uv run agy.py ...`.
 
 One hidden `agy --print` per task, prompt over stdin as stream-json (no argv limit, no codepage
-mangling). Model: the top Gemini in `agy models` at -high, looked up, never written in here.
-Args after `--` go to agy verbatim.
+mangling). Model: the newest Gemini in `agy models` at --effort high, looked up, never written in
+here; --model takes a short name. Args after `--` go to agy verbatim.
 """
 import argparse
 import contextlib
@@ -24,6 +24,7 @@ SESSIONS = HOME / "claude-sessions"
 MODEL_CACHE = HOME / "claude-models.txt"     # 1 h: `agy models` is a ~3 s fetch
 UPDATE_STAMP = HOME / "claude-last-update.txt"
 JOBS = HOME / "claude-jobs.jsonl"
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AUTH_RE = re.compile(r"not logged in|sign in to|log in to|authenticat\w* fail|no token", re.I)
 # Trusted workspaces let default mode edit, and user-level command allows can write too.
 READONLY = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"]}})
@@ -50,10 +51,12 @@ def keep_updated() -> None:
             subprocess.run([AGY, "update"], timeout=180, **HIDDEN)
 
 
-def pick_model() -> str | None:
-    """The newest Gemini (highest version: gemini-4 < gemini-5 < gemini-6) at -high; a tie goes
-    to the one `agy models` lists first. xhigh and max only via -m: they empty the 5-hour quota
-    fast. None = lookup failed; agy_turn then asks agy's own model for high effort."""
+def pick_model(name: str | None = None, effort: str = "high") -> str | None:
+    """`agy models` id for --model/--effort. name: an exact id, or a short one ("carbon",
+    "orchestrator", "opus") matched as a substring; none = any Gemini. Among the matches at
+    `effort`, the newest version wins (gemini-4 < gemini-5 < gemini-6), a tie goes to the one
+    agy lists first. A name with no tiers (an Orchestrator) is taken as it is. None = no list
+    or no Gemini at that effort: agy_turn then passes --effort to agy's own model."""
     if not fresh(MODEL_CACHE, 3600):
         out = subprocess.run([AGY, "models"], timeout=60, **HIDDEN).stdout
         rows = [l.split("\t")[0] for l in out.splitlines() if "\t" in l]
@@ -61,9 +64,16 @@ def pick_model() -> str | None:
             return None
         MODEL_CACHE.write_text("\n".join(rows), encoding="utf-8")
     rows = MODEL_CACHE.read_text(encoding="utf-8").split()
-    high = [r for r in rows if r.startswith("gemini-") and r.endswith("-high")]
+    if name in rows:
+        return name
+    hits = [r for r in rows if name in r] if name else [r for r in rows if r.startswith("gemini-")]
+    pool = [r for r in hits if r.endswith("-" + effort)]
+    if name and not pool:
+        pool = [r for r in hits if r.rsplit("-", 1)[1] not in EFFORTS]   # untiered: Orchestrator
+    if name and not pool:
+        raise RuntimeError(f"no model matches '{name}' at {effort}. Run `agy models` for the names.")
     ver = lambda r: tuple(map(int, re.findall(r"\d+", r.split("-")[1]))) or (0,)  # unversioned: 0
-    return max(high, key=ver, default=None)   # max keeps the first of equals: agy's order
+    return max(pool, key=ver, default=None)   # max keeps the first of equals: agy's order
 
 
 def log_job(**rec) -> None:
@@ -92,8 +102,8 @@ def agy_turn(prompt: str, a, conv: str | None = None) -> dict:
            "--print-timeout", f"{a.timeout}s", "--add-dir", os.getcwd()]
     if a.model:
         cmd += ["--model", a.model]
-    elif a.cmd != "setup" and "--effort" not in a.extra:   # --effort clashes with a -high id
-        cmd += ["--effort", "high"]
+    elif a.cmd != "setup":            # agy refuses --effort next to an id that carries a tier
+        cmd += ["--effort", a.effort]
     if a.write:
         cmd += ["--mode", "accept-edits"]     # inside --add-dir dirs only
     elif a.cmd != "image":                    # image tool writes into agy's own folder
@@ -252,8 +262,10 @@ def main() -> int:
     argv = sys.argv[1:]
     i = argv.index("--") if "--" in argv else len(argv)
     c = argparse.ArgumentParser(add_help=False)
-    c.add_argument("-m", "--model",
-                   help="exact id from `agy models` (default: newest Gemini at -high)")
+    c.add_argument("-m", "--model", help="id from `agy models` or a short name such as carbon, "
+                   "orchestrator, opus (default: newest Gemini)")
+    # xhigh and max empty the 5-hour quota fast, so they are opt-in.
+    c.add_argument("-e", "--effort", choices=EFFORTS, default="high", help="default: high")
     c.add_argument("-j", "--jobs", type=int, default=4, help="parallel agy processes")
     # 480 + 30 s grace stays under the Bash tool's 600 s cap, so our error fires, not its kill.
     c.add_argument("-t", "--timeout", type=int, default=480, help="seconds per turn")
@@ -288,8 +300,8 @@ def main() -> int:
     if a.cmd in ("setup", "usage", "status"):
         return a.fn(a)
     keep_updated()
-    a.model = a.model or pick_model()
     try:
+        a.model = pick_model(a.model, a.effort)
         return a.fn(a)
     except (RuntimeError, OSError) as e:
         sys.exit(str(e))
