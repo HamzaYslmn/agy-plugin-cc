@@ -27,7 +27,7 @@ JOBS = HOME / "claude-jobs.jsonl"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AUTH_RE = re.compile(r"not logged in|sign in to|log in to|authenticat\w* fail|no token", re.I)
 # Trusted workspaces let default mode edit, and user-level command allows can write too.
-READONLY = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)"]}})
+READONLY = ["write_file(*)", "command(*)"]
 # The window flash: agy's background updater runs detached (no console) and its `agy --version`
 # child gets a fresh visible one. Only this switch reaches it ("true" exactly); keep_updated()
 # takes over the updating, in our hidden console.
@@ -35,8 +35,13 @@ os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
 HIDDEN = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
 if os.name == "nt":
     HIDDEN["creationflags"] = 0x08000000      # CREATE_NO_WINDOW
-PREAMBLE = ("Workspace: {root}\nRead files with view_file using absolute paths. "
-            "Do not use run_command to read, list or move files.\n\n")
+MAX_FILES = 1500                              # paths listed per workspace dir, ~20k tokens
+PREAMBLE = ("Workspace: {root}\nYou have no tool that lists or searches files, so they are listed "
+            "below. Research on your own: open whatever is relevant with read_file and absolute "
+            "paths, and give subagents the exact paths. Do not use run_command to read, list, "
+            "search or move files. Use search_web whenever current or outside facts help. "
+            "Stay inside the workspace: a read outside it can end the run."
+            "\n\n{files}\n\nTask:\n")
 
 
 def fresh(path: Path, secs: int) -> bool:
@@ -96,24 +101,58 @@ def run(prompt: str, a, conv: str | None = None, label: str | None = None) -> di
         raise
 
 
+def list_files(root: str) -> str:
+    """The files under root for the prompt: agy dropped its list and search tools, and read-only
+    mode denies the shell. Git's view (tracked + untracked, minus ignored), else a plain walk."""
+    files = None
+    with contextlib.suppress(OSError):              # git not installed
+        p = subprocess.run(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard"], **HIDDEN)
+        files = p.stdout.split("\0")[:-1] if p.returncode == 0 else None
+    if files is None:
+        files = []
+        # ponytail: the walk stops at 20k files (cwd = home dir); point it at a subfolder instead
+        for d, subs, names in os.walk(root):
+            subs[:] = [s for s in subs if s[0] != "." and s not in ("node_modules", "__pycache__")]
+            files += [Path(d, n).relative_to(root).as_posix() for n in names]
+            if len(files) > 20000:
+                break
+    files.sort(key=lambda f: (f.count("/"), f))     # shallow first, so a cut keeps the overview
+    cut = f" (first {MAX_FILES} shown, deeper ones left out)" if len(files) > MAX_FILES else ""
+    return "\n".join([f"{len(files)} files in {root}{cut}:", *files[:MAX_FILES]])
+
+
+def permissions(roots: list[str], write: bool) -> str:
+    """--settings JSON. It replaces the user's saved rules, so start from those. The explicit read
+    allow matters: agy asks before reading e.g. .git, and an ask ends a headless run with no
+    answer. A deny is only an error the model sees and works around."""
+    saved = HOME / "settings.json"
+    rules = json.loads(saved.read_text(encoding="utf-8")).get("permissions", {}) if saved.exists() else {}
+    rules["allow"] = rules.get("allow", []) + [f"read_file({r})" for r in roots] + ["read_url(*)"]
+    if not write:
+        rules["deny"] = rules.get("deny", []) + READONLY
+    return json.dumps({"permissions": rules})
+
+
 def agy_turn(prompt: str, a, conv: str | None = None) -> dict:
     """One agy turn -> result record, plus the model agy reports it ran."""
+    roots = [os.path.abspath(d) for d in [".", *a.dir]]
     cmd = [AGY, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
-           "--print-timeout", f"{a.timeout}s", "--add-dir", os.getcwd()]
+           "--print-timeout", f"{a.timeout}s"]
+    for d in roots:
+        cmd += ["--add-dir", d]
     if a.model:
         cmd += ["--model", a.model]
     elif a.cmd != "setup":            # agy refuses --effort next to an id that carries a tier
         cmd += ["--effort", a.effort]
     if a.write:
-        cmd += ["--mode", "accept-edits"]     # inside --add-dir dirs only
-    elif a.cmd != "image":                    # image tool writes into agy's own folder
-        cmd += ["--settings", READONLY]
-    for d in a.dir:
-        cmd += ["--add-dir", d]
+        cmd += ["--mode", "accept-edits"]
+    if a.cmd != "image":                      # image tool writes into agy's own folder
+        cmd += ["--settings", permissions(roots, a.write)]
+    if a.cmd == "ask" and not conv:           # a resumed session already has the list
+        prompt = PREAMBLE.format(root=roots[0], files="\n\n".join(map(list_files, roots))) + prompt
     cmd += ["--conversation", conv] if conv else []
     cmd += a.extra
-    msg = json.dumps({"event": "user", "message": {"role": "user", "content":
-                      PREAMBLE.format(root=os.getcwd()) + prompt}}) + "\n"
+    msg = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
 
     for attempt in (1, 2, 3):   # a cold start can answer with a sign-in message: retry that only
         try:

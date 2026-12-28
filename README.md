@@ -12,7 +12,8 @@ looked up each hour, so no model name goes stale. `--effort` and `--model` chang
 Codex plugin. `xhigh` and `max` empty the 5-hour quota fast. `--model` takes a short name
 (`carbon`, `orchestrator`, `opus`) and picks the newest match.
 
-Gemini only reads your files unless you ask it to change something. It can also make images.
+Gemini starts in the folder you are working in, sees its file list and picks what to read by itself.
+It only reads your files unless you ask it to change something. It can also search the web and make images.
 
 ## What you need
 
@@ -34,6 +35,7 @@ Gemini only reads your files unless you ask it to change something. It can also 
 ## Examples
 
 ```
+/agy:agy look through my files and tell me what to improve next
 /agy:agy review src/worker.py for race conditions
 /agy:agy fix the failing test in tests/test_api.py
 /agy:agy --effort xhigh find the deadlock in src/queue.py

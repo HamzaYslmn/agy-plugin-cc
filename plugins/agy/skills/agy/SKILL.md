@@ -33,6 +33,8 @@ How to forward it:
   Gemini runs at high.
 - Add `-w` after `ask` only if the user's own words ask to change, fix, write, create or delete files.
   Without `-w`, Gemini is read-only.
+- Gemini works in the current folder: it gets the file list and may read everything in it. Add `-d <path>`
+  after `ask` only for a folder outside it that the user names.
 - If the request is to generate an image, run this instead and add `--aspect 16:9` if a ratio is named:
   `uv run ${CLAUDE_SKILL_DIR}/agy.py image "<image description>" -o <path the user gave, else agy-image.jpg>`
 - Return stdout exactly as it is. Do not summarize, translate or comment.
